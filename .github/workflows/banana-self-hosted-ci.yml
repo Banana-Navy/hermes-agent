@@ -1,0 +1,47 @@
+name: Banana Navy self-hosted CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: banana-self-hosted-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kanban-anchor-gates:
+    name: Kanban anchor gates
+    runs-on: [self-hosted, Linux, ARM64, hermes-ci]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Prepare Python 3.11
+        run: |
+          set -euo pipefail
+          uv python install 3.11
+          uv sync --locked --python 3.11 --extra dev
+
+      - name: Run targeted kanban gates
+        run: |
+          set -euo pipefail
+          uv run pytest \
+            tests/hermes_cli/test_kanban_db.py \
+            tests/hermes_cli/test_kanban_worktree_isolation.py \
+            tests/hermes_cli/test_kanban_project_link.py \
+            tests/hermes_cli/test_kanban_decompose.py \
+            tests/hermes_cli/test_kanban_decompose_db.py \
+            -q
+
+      - name: Ruff changed surfaces
+        run: |
+          set -euo pipefail
+          uv run ruff check \
+            hermes_cli/kanban_db.py \
+            tests/hermes_cli/test_kanban_db.py \
+            tests/hermes_cli/test_kanban_worktree_isolation.py
