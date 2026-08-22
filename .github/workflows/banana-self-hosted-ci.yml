@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV: /home/komer/.local/bin/uv
+
 concurrency:
   group: banana-self-hosted-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -24,13 +27,13 @@ jobs:
       - name: Prepare Python 3.11
         run: |
           set -euo pipefail
-          uv python install 3.11
-          uv sync --locked --python 3.11 --extra dev
+          "$UV" python install 3.11
+          "$UV" sync --locked --python 3.11 --extra dev
 
       - name: Run targeted kanban gates
         run: |
           set -euo pipefail
-          uv run pytest \
+          "$UV" run pytest \
             tests/hermes_cli/test_kanban_db.py \
             tests/hermes_cli/test_kanban_worktree_isolation.py \
             tests/hermes_cli/test_kanban_project_link.py \
@@ -41,7 +44,7 @@ jobs:
       - name: Ruff changed surfaces
         run: |
           set -euo pipefail
-          uv run ruff check \
+          "$UV" run ruff check \
             hermes_cli/kanban_db.py \
             tests/hermes_cli/test_kanban_db.py \
             tests/hermes_cli/test_kanban_worktree_isolation.py
