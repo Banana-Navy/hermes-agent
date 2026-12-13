@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -81,6 +82,34 @@ def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional
         return (kind, os.path.expanduser(path))
     raise argparse.ArgumentTypeError(f"unknown --workspace value {value!r}: use scratch, worktree, "
                                      "worktree:<path>, or dir:<path>")
+
+
+def _validate_workspace_preflight(
+    ws_kind: Optional[str], ws_path: Optional[str],
+) -> Optional[str]:
+    """Fail fast at ``kanban create`` when an explicit workspace path is invalid.
+
+    Prevents cards with a missing directory or non-git ``worktree:<path>`` from
+    repeatedly crashing workers at claim time.
+    """
+    if not ws_path or ws_kind not in {"worktree", "dir"}:
+        return None
+    if not os.path.isdir(ws_path):
+        return f"--workspace {ws_kind}:{ws_path} does not exist or is not a directory"
+    if ws_kind == "worktree":
+        try:
+            proc = subprocess.run(
+                ["git", "-C", ws_path, "rev-parse", "--is-inside-work-tree"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None  # git unavailable in minimal env: fail open
+        if proc.returncode != 0 or proc.stdout.strip() != "true":
+            return (
+                f"--workspace worktree:{ws_path} is not a git repository "
+                f"(use --workspace dir:{ws_path} or initialize git first)"
+            )
+    return None
 
 
 def _parse_branch_flag(value: Optional[str]) -> Optional[str]:
@@ -352,6 +381,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
         return _err(f"kanban: {exc}", 2)
     if branch_name and ws_kind != "worktree":
         return _err("kanban: --branch is only valid with --workspace worktree", 2)
+    ws_err = _validate_workspace_preflight(ws_kind, ws_path)
+    if ws_err:
+        return _err(f"kanban: {ws_err}", 2)
     try:
         max_runtime = _parse_duration(getattr(args, "max_runtime", None))
     except ValueError as exc:
