@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -25,6 +26,8 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_SOFT_DEADLINE_RATIO    = 0.80    # nudge worker at 80% of max_runtime_seconds
+_CTX_RESUME_GIT_TIMEOUT = 3       # seconds; read-only git status/log probe on retries
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -98,6 +101,13 @@ def _ctx_header(lines: list[str], task: Task) -> None:
         )
         effective_terminal_timeout = terminal_timeout or os.environ.get("TERMINAL_TIMEOUT")
         lines.append(f"Max runtime: {task.max_runtime_seconds}s")
+        if task.max_runtime_seconds >= 60:
+            soft_s = int(task.max_runtime_seconds * _SOFT_DEADLINE_RATIO)
+            lines.append(
+                f"Soft deadline: {soft_s}s ({soft_s // 60}m) "
+                f"(at 80% of max runtime, stop exploring, commit verified progress, "
+                f"and complete or hand off remaining work cleanly)"
+            )
         if effective_terminal_timeout:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
     if task.branch_name:
@@ -127,7 +137,55 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
     lines.append("")
 
 
-def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
+def _ctx_workspace_resume_state(workspace_path: Optional[str]) -> list[str]:
+    """Bounded, read-only git status/log snapshot injected on retries so the
+    next worker resumes from prior commits/edits instead of redoing discovery."""
+    if not workspace_path or not os.path.isdir(workspace_path):
+        return []
+    try:
+        inside = subprocess.run(
+            ["git", "-C", workspace_path, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=_CTX_RESUME_GIT_TIMEOUT, check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return []
+        log_proc = subprocess.run(
+            ["git", "-C", workspace_path, "log", "-n", "3", "--oneline"],
+            capture_output=True, text=True, timeout=_CTX_RESUME_GIT_TIMEOUT, check=False,
+        )
+        status_proc = subprocess.run(
+            ["git", "-C", workspace_path, "status", "--short"],
+            capture_output=True, text=True, timeout=_CTX_RESUME_GIT_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    recent_commits = [ln for ln in (log_proc.stdout or "").splitlines() if ln.strip()][:3]
+    dirty_files = [ln for ln in (status_proc.stdout or "").splitlines() if ln.strip()][:20]
+    if not recent_commits and not dirty_files:
+        return []
+    out = [
+        "### Resume state in workspace",
+        "Prior attempt(s) already ran in this workspace. Inspect existing commits and modified files below before redoing finished work.",
+    ]
+    if recent_commits:
+        out.append("Recent commits:")
+        out.extend(f"- `{c}`" for c in recent_commits)
+    if dirty_files:
+        out.append("Uncommitted changes:")
+        out.extend(f"- `{f}`" for f in dirty_files)
+    out.append("")
+    return out
+
+
+def _ctx_prior_attempts(
+    lines: list[str],
+    conn: sqlite3.Connection,
+    task_id: str,
+    now: int,
+    *,
+    workspace_path: Optional[str] = None,
+) -> None:
     """Closed runs on this task (the active run is this worker), newest
     ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
     all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
@@ -138,6 +196,7 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
     lines.append("## Prior attempts on this task")
     if omitted_note:
         lines.append(omitted_note)
+    lines.extend(_ctx_workspace_resume_state(workspace_path))
     for offset, run in enumerate(shown):
         profile = run.profile or "(unknown)"
         outcome = run.outcome or run.status

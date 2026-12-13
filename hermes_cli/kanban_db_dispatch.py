@@ -610,6 +610,59 @@ def heartbeat_worker(
     return True
 
 
+_SOFT_DEADLINE_RATIO = 0.80
+
+
+def _maybe_emit_soft_deadline_warning(
+    conn: sqlite3.Connection,
+    *,
+    tid: str,
+    run_id: Optional[int],
+    elapsed: float,
+    limit: int,
+) -> bool:
+    """Emit a once-per-run soft-deadline warning event + comment at 80% of max_runtime.
+
+    Returns True when a new warning was recorded.
+    """
+    if limit < 60 or elapsed < int(limit * _SOFT_DEADLINE_RATIO) or elapsed >= limit:
+        return False
+    existing = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'soft_deadline_warned' "
+        "  AND (run_id IS ? OR (? IS NULL AND run_id IS NULL)) LIMIT 1",
+        (tid, run_id, run_id),
+    ).fetchone()
+    if existing is not None:
+        return False
+    remaining = max(0, int(limit - elapsed))
+    payload = {
+        "elapsed_seconds": int(elapsed),
+        "limit_seconds": limit,
+        "remaining_seconds": remaining,
+        "ratio": _SOFT_DEADLINE_RATIO,
+    }
+    with _kb.write_txn(conn):
+        still_missing = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'soft_deadline_warned' "
+            "  AND (run_id IS ? OR (? IS NULL AND run_id IS NULL)) LIMIT 1",
+            (tid, run_id, run_id),
+        ).fetchone()
+        if still_missing is not None:
+            return False
+        _kb._append_event(conn, tid, "soft_deadline_warned", payload, run_id=run_id)
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (
+                tid,
+                "dispatcher",
+                f"[soft-deadline] {int(elapsed)}s/{limit}s elapsed ({remaining}s remaining): "
+                "stop exploring, commit verified progress, and complete or hand off cleanly.",
+                int(time.time()),
+            ),
+        )
+    return True
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
@@ -623,7 +676,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     host_prefix = _kb._host_prefix()
 
     rows = conn.execute(
-        "SELECT t.id, t.worker_pid, t.worker_started_at, "
+        "SELECT t.id, t.worker_pid, t.worker_started_at, t.current_run_id, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
         "       t.max_runtime_seconds, t.claim_lock "
         "FROM tasks t "
@@ -644,6 +697,13 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
         limit = int(row["max_runtime_seconds"])
         if elapsed < limit:
+            _maybe_emit_soft_deadline_warning(
+                conn,
+                tid=row["id"],
+                run_id=_kb._row_get(row, "current_run_id"),
+                elapsed=elapsed,
+                limit=limit,
+            )
             continue
 
         pid = int(row["worker_pid"])
@@ -2606,6 +2666,10 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         override = _worker_terminal_timeout_env(task.max_runtime_seconds, env.get(var))
         if override is not None:
             env[var] = override
+    if task.max_runtime_seconds is not None and int(task.max_runtime_seconds) >= 60:
+        env["HERMES_KANBAN_SOFT_DEADLINE_SECONDS"] = str(
+            int(int(task.max_runtime_seconds) * _SOFT_DEADLINE_RATIO)
+        )
     # Pin the board DB + workspaces root so the worker's kanban paths still
     # match after `hermes -p` rewrites HERMES_HOME (symlink / Docker layouts).
     env["HERMES_KANBAN_DB"] = str(_kb.kanban_db_path(board=board))
