@@ -427,11 +427,14 @@ def _cleanup_worktree_workspace(
     branches are kept. Best-effort."""
     try:
         from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
+        from hermes_cli.worktree_retention import removal_blocker
     except Exception:
         return  # CLI safety predicates unavailable — preserve
     try:
         wp = Path(path).expanduser()
         if not wp.is_dir():
+            return
+        if not _is_linked_worktree_checkout(wp):
             return
         common = _git_common_dir(wp)
         if common is None or common.name != ".git":
@@ -445,6 +448,14 @@ def _cleanup_worktree_workspace(
                 task_id, wp,
             )
             return
+        blocker = removal_blocker(wp)
+        if blocker is not None:
+            _kb._log.info(
+                "Preserving worktree for task %s (%s): %s at %s",
+                task_id, blocker[0], blocker[1], wp,
+            )
+            return
+        checked_out_branch = (_git_current_branch(wp) or "").strip()
         # Windows cannot delete a directory while this process has its current
         # directory inside it. Completed workers normally run from their own
         # linked worktree, so move this process back to the main checkout
@@ -483,10 +494,10 @@ def _cleanup_worktree_workspace(
             return
         _kb._log.debug("Removed worktree workspace: %s", wp)
         branch = (branch_name or "").strip() or f"wt/{task_id}"
-        if branch.startswith("wt/"):
+        if branch.startswith("wt/") and checked_out_branch == branch:
             _git(repo_root, "branch", "-D", branch, timeout=30)
-    except Exception:
-        pass  # best-effort — never block completion
+    except Exception as exc:
+        _kb._log.warning("Worktree cleanup failed for task %s at %s: %s", task_id, path, exc)
 
 
 def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
@@ -626,12 +637,24 @@ def _git_toplevel(path: Path) -> Optional[Path]:
         return Path(out).expanduser()
 
 
-def _git_branch_exists(repo_root: Path, branch_name: str) -> bool:
+def _git_branch_state(repo_root: Path, branch_name: str) -> Optional[bool]:
+    """Return True if ``branch_name`` exists, False if provably absent, None on git error."""
     try:
         result = _git(repo_root, "show-ref", "--verify", f"refs/heads/{branch_name}", timeout=30)
     except Exception:
+        return None
+    if result.returncode == 0:
+        return True
+    # ``git show-ref --verify`` exits 128 with "not a valid ref" when the ref is absent
+    # (and 1 in some versions); any other failure (lock/corrupt repo) is unknown state.
+    stderr = (result.stderr or "").lower()
+    if result.returncode == 1 or "not a valid ref" in stderr:
         return False
-    return result.returncode == 0
+    return None
+
+
+def _git_branch_exists(repo_root: Path, branch_name: str) -> bool:
+    return _git_branch_state(repo_root, branch_name) is True
 
 
 def _git_abs_path(path: Path, flag: str) -> Optional[Path]:
@@ -679,20 +702,98 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def _is_valid_linked_worktree_of(target: Path, repo_common: Optional[Path]) -> bool:
+    if not target.is_dir() or repo_common is None or not _is_linked_worktree_checkout(target):
+        return False
+    target_top = _git_toplevel(target)
+    return (
+        target_top is not None
+        and _path_key(target_top.resolve(strict=False)) == _path_key(target.resolve(strict=False))
+        and _path_key(_git_common_dir(target)) == _path_key(repo_common)
+    )
+
+
+def _rollback_failed_worktree_add(
+    repo_root: Path,
+    target: Path,
+    branch_name: str,
+    *,
+    delete_branch: bool,
+    remove_target: bool = True,
+) -> None:
+    """Best-effort rollback after a failed or timed-out ``git worktree add``."""
+    if remove_target:
+        for args in (
+            ("worktree", "unlock", str(target)),
+            ("worktree", "remove", "--force", str(target)),
+        ):
+            with contextlib.suppress(Exception):
+                _git(repo_root, *args, timeout=30)
+        if target.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(target)
+    with contextlib.suppress(Exception):
+        _git(repo_root, "worktree", "prune", timeout=15)
+    if delete_branch:
+        with contextlib.suppress(Exception):
+            _git(repo_root, "branch", "-D", branch_name, timeout=15)
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
-    if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
+    if _is_valid_linked_worktree_of(target, repo_common):
         return
+    if target.exists():
+        if target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
+        else:
+            raise RuntimeError(
+                f"worktree target {target} already exists and is not a linked git worktree of {repo_root}"
+            )
     target.parent.mkdir(parents=True, exist_ok=True)
-    if _git_branch_exists(repo_root, branch_name):
+    branch_state = _git_branch_state(repo_root, branch_name)
+    created_branch = branch_state is False
+    if branch_state is True:
         args = ["worktree", "add", str(target), branch_name]
     else:
         args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
-    result = _git(repo_root, *args, timeout=60)
+    try:
+        result = _git(repo_root, *args, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        _rollback_failed_worktree_add(repo_root, target, branch_name, delete_branch=created_branch)
+        raise RuntimeError(
+            f"git worktree add timed out for {target} on branch {branch_name}: {exc}"
+        ) from exc
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
+        if "missing but already registered worktree" in stderr.lower():
+            with contextlib.suppress(Exception):
+                _git(repo_root, "worktree", "prune", timeout=15)
+            try:
+                result = _git(repo_root, *args, timeout=60)
+            except subprocess.TimeoutExpired as exc:
+                _rollback_failed_worktree_add(
+                    repo_root, target, branch_name, delete_branch=created_branch
+                )
+                raise RuntimeError(
+                    f"git worktree add timed out after prune for {target} on branch {branch_name}: {exc}"
+                ) from exc
+            stderr = (result.stderr or result.stdout or "").strip()
+    if result.returncode != 0:
+        stderr_lower = stderr.lower()
+        branch_already_exists = "already exists" in stderr_lower and "branch" in stderr_lower
+        path_already_exists = (
+            "already exists" in stderr_lower and "branch" not in stderr_lower
+        ) or _is_valid_linked_worktree_of(target, repo_common)
+        _rollback_failed_worktree_add(
+            repo_root,
+            target,
+            branch_name,
+            delete_branch=created_branch and not branch_already_exists,
+            remove_target=not path_already_exists,
+        )
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )

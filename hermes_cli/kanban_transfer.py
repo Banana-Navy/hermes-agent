@@ -247,9 +247,26 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
         _scrub_local_state(conn)
 
         dropped = rehomed = 0
+        attachments_root_resolved = attachments_dir.resolve(strict=False)
         for row in conn.execute("SELECT id, task_id, stored_path FROM task_attachments").fetchall():
-            landed = attachments_dir / row["task_id"] / Path(row["stored_path"]).name
-            if landed.is_file():
+            task_seg = str(row["task_id"] or "")
+            raw_stored = str(row["stored_path"] or "")
+            name = Path(raw_stored).name if raw_stored else ""
+            safe_task_seg = (
+                bool(task_seg)
+                and task_seg not in {".", ".."}
+                and "/" not in task_seg
+                and "\\" not in task_seg
+                and ":" not in task_seg
+            )
+            safe_name = bool(name) and name not in {".", ".."}
+            landed = (attachments_dir / task_seg / name) if (safe_task_seg and safe_name) else None
+            if (
+                landed is not None
+                and not landed.is_symlink()
+                and landed.is_file()
+                and landed.resolve(strict=False).is_relative_to(attachments_root_resolved)
+            ):
                 conn.execute("UPDATE task_attachments SET stored_path = ? WHERE id = ?", (str(landed), row["id"]))
                 rehomed += 1
             else:
@@ -317,36 +334,56 @@ def import_board(
                 "cannot determine a board name from the archive — pass one "
                 "explicitly with --as <slug>"
             )
-        target = _available_slug(requested)
-
         staged_meta = _read_board_metadata(extracted / "board.json")
 
-        board_root = kb.board_dir(target)
-        board_root.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged_db), str(board_root / "kanban.db"))
-        for tree in ("attachments", "logs"):
-            src = extracted / tree
-            if src.is_dir():
-                shutil.move(str(src), str(board_root / tree))
+        # Atomically claim a fresh board directory so concurrent imports never
+        # collide or roll back each other's files.
+        stem = requested[:58].rstrip("-_") or "board"
+        target = _available_slug(requested)
+        suffix = 2
+        while True:
+            board_root = kb.board_dir(target)
+            board_root.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                board_root.mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                while kb.board_exists(f"{stem}-{suffix}") or kb.board_dir(f"{stem}-{suffix}").exists():
+                    suffix += 1
+                target = f"{stem}-{suffix}"
+                suffix += 1
+        try:
+            shutil.move(str(staged_db), str(board_root / "kanban.db"))
+            for tree in ("attachments", "logs"):
+                src = extracted / tree
+                if src.is_dir():
+                    shutil.move(str(src), str(board_root / tree))
+        except BaseException:
+            shutil.rmtree(board_root, ignore_errors=True)
+            raise
 
-    # Rewritten rather than moved across: the archive's copy names a slug
-    # and a workdir that belong to the exporting machine.
-    name = str(staged_meta.get("name") or manifest.get("board_name") or target)
-    kb.write_board_metadata(
-        target,
-        name=name,
-        description=str(staged_meta.get("description") or ""),
-        icon=str(staged_meta.get("icon") or ""),
-        color=str(staged_meta.get("color") or ""),
-        archived=False,
-    )
-    # Bring the imported schema up to this install's version before the
-    # relocation pass writes to it.
-    kb.init_db(board=target)
+    try:
+        # Rewritten rather than moved across: the archive's copy names a slug
+        # and a workdir that belong to the exporting machine.
+        name = str(staged_meta.get("name") or manifest.get("board_name") or target)
+        kb.write_board_metadata(
+            target,
+            name=name,
+            description=str(staged_meta.get("description") or ""),
+            icon=str(staged_meta.get("icon") or ""),
+            color=str(staged_meta.get("color") or ""),
+            archived=False,
+        )
+        # Bring the imported schema up to this install's version before the
+        # relocation pass writes to it.
+        kb.init_db(board=target)
 
-    with kbc.connect_closing(board=target) as conn:
-        stats, warnings = _relocate_imported_rows(conn, target)
-        counts = _count_rows(conn)
+        with kbc.connect_closing(board=target) as conn:
+            stats, warnings = _relocate_imported_rows(conn, target)
+            counts = _count_rows(conn)
+    except BaseException:
+        shutil.rmtree(board_root, ignore_errors=True)
+        raise
 
     if activate:
         kb.set_current_board(target)
