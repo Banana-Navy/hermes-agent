@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
@@ -340,9 +341,14 @@ class ToolCallGuardrailController:
 
     def __init__(self, config: ToolCallGuardrailConfig | None = None):
         self.config = config or ToolCallGuardrailConfig()
+        self._lock = threading.RLock()
         self.reset_for_turn()
 
     def reset_for_turn(self) -> None:
+        with self._lock:
+            self._reset_for_turn_locked()
+
+    def _reset_for_turn_locked(self) -> None:
         self._exact_failure_counts: dict[ToolCallSignature, int] = {}
         # tool -> DISTINCT failing signatures this turn. An identical repeat is the exact-failure
         # steer's job, never this halt's, so repeats add nothing here (#96247).
@@ -378,7 +384,8 @@ class ToolCallGuardrailController:
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
-        return self._halt_decision
+        with self._lock:
+            return self._halt_decision
 
     def _decide(
         self, action: str, code: str, tool_name: str, count: int, signature: ToolCallSignature,
@@ -393,6 +400,10 @@ class ToolCallGuardrailController:
         return decision
 
     def before_call(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
+        with self._lock:
+            return self._before_call_locked(tool_name, args)
+
+    def _before_call_locked(self, tool_name: str, args: Mapping[str, Any] | None) -> ToolGuardrailDecision:
         args = _coerce_args(args)
         signature = ToolCallSignature.from_call(tool_name, args)
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
@@ -426,6 +437,13 @@ class ToolCallGuardrailController:
         return self._decide("steer", code, tool_name, count, signature, **fmt)
 
     def after_call(
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        *, failed: bool | None = None,
+    ) -> ToolGuardrailDecision:
+        with self._lock:
+            return self._after_call_locked(tool_name, args, result, failed=failed)
+
+    def _after_call_locked(
         self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
         *, failed: bool | None = None,
     ) -> ToolGuardrailDecision:
@@ -531,6 +549,15 @@ class ToolCallGuardrailController:
         self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
         *, tool_call_id: str = "", failed: bool = False,
     ) -> IdenticalCallObservation:
+        with self._lock:
+            return self._observe_call_locked(
+                tool_name, args, result, tool_call_id=tool_call_id, failed=failed
+            )
+
+    def _observe_call_locked(
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        *, tool_call_id: str = "", failed: bool = False,
+    ) -> IdenticalCallObservation:
         """Track consecutive identical calls; return notice + dedupe stub info.
 
         ``notice`` fires from the threshold-th consecutive identical (tool, args, result) call
@@ -628,7 +655,8 @@ class ToolCallGuardrailController:
     def record_persisted_result(self, tool_call_id: str, file_path: str) -> None:
         """Remember the spillover path a persisted result was saved to."""
         if tool_call_id and file_path:
-            self._persisted_result_paths[tool_call_id] = file_path
+            with self._lock:
+                self._persisted_result_paths[tool_call_id] = file_path
 
     def _build_result_reference_stub(self, tool_name: str, args: Mapping[str, Any] | None) -> str:
         """Reference stub for a byte-identical duplicate result (tool + args preview)."""
@@ -658,7 +686,7 @@ class ToolCallGuardrailController:
         cap_field, count_attr, code = spec
         cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
         increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
-        if increment and cap and count >= cap:
+        if increment and cap and (count + increment) > cap:
             return self._decide("block", code, tool_name, count, signature, cap=cap)
         setattr(self, count_attr, count + increment)
         return None
