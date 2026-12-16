@@ -80,8 +80,14 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     if not goal_text:
         return
 
+    last_turn_result: dict | None = None
+
     def _quiet_turn(prompt: str) -> dict:
+        nonlocal last_turn_result
         result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
+        if isinstance(result, dict):
+            last_turn_result = result
+            cli._last_turn_result = result
         _sync_cli_session_id_from_agent(cli)
         # A goal turn's handed-back /steer: the judge, not this turn, decides whether more turns
         # run under the claim, so it goes to the worker log instead of being dropped.
@@ -92,12 +98,20 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         resp = result.get("final_response", "") if isinstance(result, dict) else str(result)
         if resp:
             print(resp)
-        # Carry failed/failure_reason so run_kanban_goal_loop can stop on a failed
-        # worker turn instead of grinding out empty continuation turns (#91264).
+        # Carry failed/failure_reason (and interrupted/partial/incomplete) so
+        # run_kanban_goal_loop stops on a failed or interrupted worker turn
+        # instead of grinding out empty continuation turns (#91264).
+        if not isinstance(result, dict):
+            return {"response": resp or "", "failed": False, "failure_reason": None}
         return {
             "response": resp or "",
-            "failed": result.get("failed", False) if isinstance(result, dict) else False,
-            "failure_reason": result.get("failure_reason") if isinstance(result, dict) else None,
+            "failed": bool(
+                result.get("failed")
+                or result.get("interrupted")
+                or result.get("partial")
+                or result.get("completed") is False
+            ),
+            "failure_reason": "interrupted" if result.get("interrupted") else result.get("failure_reason"),
         }
 
     def _task_status() -> str | None:
@@ -114,6 +128,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         max_turns=task.goal_max_turns or _DEF_TURNS, first_response=first_response or "",
         log=log or (lambda m: logger.info("%s", m)),
     )
+    return last_turn_result
 
 
 def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
@@ -126,7 +141,23 @@ def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
         logger.info("%s", msg)
         print(msg, flush=True)
 
-    _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
+    def _chat_turn(prompt: str) -> dict:
+        resp = cli.chat(prompt) or ""
+        last = getattr(cli, "_last_turn_result", None)
+        if not isinstance(last, dict):
+            return {"response": resp, "failed": False, "failure_reason": None}
+        return {
+            "response": resp,
+            "failed": bool(
+                last.get("failed")
+                or last.get("interrupted")
+                or last.get("partial")
+                or last.get("completed") is False
+            ),
+            "failure_reason": "interrupted" if last.get("interrupted") else last.get("failure_reason"),
+        }
+
+    _run_kanban_goal_loop_q(cli, first_response, run_turn=_chat_turn, log=_log)
 
 
 def _sync_cli_session_id_from_agent(cli) -> None:
@@ -346,7 +377,10 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     # authority this process can no longer prove (round-3 finding).
     if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _exit_code == 0:
         try:
-            _run_kanban_goal_loop_q(cli, response)
+            _goal_last = _run_kanban_goal_loop_q(cli, response)
+            if isinstance(_goal_last, dict):
+                result = _goal_last
+                _exit_code = _single_query_exit_code(result)
         except Exception as _goal_exc:
             logger.debug("kanban goal loop failed: %s", _goal_exc)
 

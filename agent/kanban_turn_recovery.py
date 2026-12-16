@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import sqlite3
 import time
 from pathlib import Path
@@ -125,11 +126,19 @@ def max_recovery_attempts() -> int:
     return max(0, min(value, 10))
 
 
-def recovery_delay_seconds(attempt: int) -> float:
-    """Backoff before recovery attempt ``attempt`` (1-based); last entry repeats."""
+def recovery_delay_seconds(attempt: int, *, jitter_ratio: float = 0.0) -> float:
+    """Backoff before recovery attempt ``attempt`` (1-based); last entry repeats.
+
+    When ``jitter_ratio > 0`` and the base delay is positive, adds bounded
+    uniform jitter in ``[0, base * jitter_ratio]`` to decorrelate concurrent
+    workers recovering from a shared provider outage.
+    """
     attempt = max(attempt, 1)
     index = min(attempt - 1, len(RECOVERY_DELAYS_SECONDS) - 1)
-    return RECOVERY_DELAYS_SECONDS[index]
+    base = RECOVERY_DELAYS_SECONDS[index]
+    if jitter_ratio > 0.0 and base > 0.0:
+        return base + random.uniform(0.0, base * jitter_ratio)
+    return base
 
 
 def _turn_exit_is_terminal(result: dict) -> bool:
@@ -334,6 +343,40 @@ def _emit_recovery_skipped(emit: Optional[Callable[[str], None]], task_id: Optio
             logger.debug("kanban turn-recovery emit failed", exc_info=True)
 
 
+def _sleep_interruptible(
+    delay: float,
+    *,
+    sleep_fn: Callable[[float], None],
+    is_interrupted: Optional[Callable[[], bool]],
+    on_wait_tick: Optional[Callable[[], None]],
+    poll_interval: float = 0.5,
+) -> bool:
+    """Sleep for ``delay`` seconds; returns True if interrupted before completion."""
+    if is_interrupted is not None and is_interrupted():
+        return True
+    if is_interrupted is None and on_wait_tick is None:
+        sleep_fn(delay)
+        return False
+    if delay <= 0:
+        if on_wait_tick is not None:
+            on_wait_tick()
+        return bool(is_interrupted and is_interrupted())
+    step = max(poll_interval, 0.01)
+    remaining = delay
+    while remaining > 0:
+        if is_interrupted is not None and is_interrupted():
+            return True
+        if on_wait_tick is not None:
+            try:
+                on_wait_tick()
+            except Exception:
+                logger.debug("kanban turn-recovery wait tick failed", exc_info=True)
+        chunk = min(step, remaining)
+        sleep_fn(chunk)
+        remaining -= chunk
+    return bool(is_interrupted and is_interrupted())
+
+
 def recover_failed_kanban_turns(
     turn_fn: Callable[[str], Any],
     get_result: Callable[[], Any],
@@ -342,6 +385,10 @@ def recover_failed_kanban_turns(
     emit: Optional[Callable[[str], None]] = None,
     claim_check: Optional[Callable[[], bool]] = None,
     task_id: Optional[str] = None,
+    is_interrupted: Optional[Callable[[], bool]] = None,
+    on_wait_tick: Optional[Callable[[], None]] = None,
+    jitter_ratio: float = 0.0,
+    poll_interval: float = 0.5,
 ) -> int:
     """Retry an authorised kanban worker turn in place; returns attempts made.
 
@@ -360,6 +407,8 @@ def recover_failed_kanban_turns(
     attempts = 0
     check = claim_check or worker_claim_is_live
     while True:
+        if is_interrupted is not None and is_interrupted():
+            return attempts
         result = get_result()
         if not should_recover_turn(result, attempt=attempts, task_id=task_id):
             return attempts
@@ -367,7 +416,7 @@ def recover_failed_kanban_turns(
             _emit_recovery_skipped(emit, task_id)
             return attempts
         attempts += 1
-        delay = recovery_delay_seconds(attempts)
+        delay = recovery_delay_seconds(attempts, jitter_ratio=jitter_ratio)
         message = (
             f"[kanban] provider failure on {_resolve_task_id(task_id) or 'task'} — retrying the turn in place "
             f"(attempt {attempts}/{max_recovery_attempts()}) after {int(delay)}s; session context preserved"
@@ -378,7 +427,14 @@ def recover_failed_kanban_turns(
                 emit(message)
             except Exception:
                 logger.debug("kanban turn-recovery emit failed", exc_info=True)
-        sleep_fn(delay)
+        if _sleep_interruptible(
+            delay,
+            sleep_fn=sleep_fn,
+            is_interrupted=is_interrupted,
+            on_wait_tick=on_wait_tick,
+            poll_interval=poll_interval,
+        ):
+            return attempts
         # Re-prove ownership AFTER the backoff and immediately before model re-entry: the
         # dispatcher can reclaim or settle this run while we sleep, and the pre-sleep proof
         # alone would let that one attempt run without live ownership (round-5 finding F1 —
