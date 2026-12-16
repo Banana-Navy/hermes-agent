@@ -680,7 +680,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
             # Surface corrupt cells as read errors instead of silent wrong data.
             conn.execute("PRAGMA cell_size_check=ON")
             out = under_lock(conn)
-    except Exception:
+    except BaseException:
         conn.close()
         raise
     return conn, out
@@ -1164,7 +1164,7 @@ def _add_scheduled_until(conn: sqlite3.Connection, ddl: str) -> None:
     try:
         if _add_column_if_missing(conn, "tasks", "scheduled_until", ddl) and _table_exists(conn, "task_events"):
             backfill_scheduled_deadlines(conn)
-    except Exception:
+    except BaseException:
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK TO scheduled_until_add")
             conn.execute("RELEASE scheduled_until_add")
@@ -1214,7 +1214,7 @@ def _rebuild_drifted_tables(conn: sqlite3.Connection) -> None:
             for index_sql in index_sqls:
                 conn.execute(index_sql)
         conn.execute("COMMIT")
-    except Exception:
+    except BaseException:
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK")
         raise
@@ -1312,7 +1312,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         conn.execute(f"SAVEPOINT {savepoint}")
         try:
             yield conn
-        except Exception:
+        except BaseException:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute(f"ROLLBACK TO {savepoint}")
                 conn.execute(f"RELEASE {savepoint}")
@@ -1324,7 +1324,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
         yield conn
-    except Exception:
+    except BaseException:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
         with contextlib.suppress(sqlite3.OperationalError):
@@ -1333,9 +1333,9 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     else:
         try:
             _execute_boundary_with_retry(conn, "COMMIT")
-        except Exception:
-            # COMMIT exhausted retries with the txn still open; roll back so the
-            # connection isn't poisoned for the next BEGIN IMMEDIATE.
+        except BaseException:
+            # COMMIT exhausted retries or was cancelled with the txn still open;
+            # roll back so the connection isn't poisoned for the next BEGIN IMMEDIATE.
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ROLLBACK")
             raise
