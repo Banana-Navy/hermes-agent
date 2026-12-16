@@ -359,7 +359,10 @@ def _sleep_interruptible(
         return False
     if delay <= 0:
         if on_wait_tick is not None:
-            on_wait_tick()
+            try:
+                on_wait_tick()
+            except Exception:
+                logger.debug("kanban turn-recovery wait tick failed", exc_info=True)
         return bool(is_interrupted and is_interrupted())
     step = max(poll_interval, 0.01)
     remaining = delay

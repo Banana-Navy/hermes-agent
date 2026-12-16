@@ -84,10 +84,31 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _quiet_turn(prompt: str) -> dict:
         nonlocal last_turn_result
-        result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
+        try:
+            result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
+        except Exception as exc:
+            failure = {
+                "final_response": "",
+                "failed": True,
+                "completed": False,
+                "failure_reason": type(exc).__name__,
+                "error": str(exc),
+            }
+            last_turn_result = failure
+            cli._last_turn_result = failure
+            return {"response": "", "failed": True, "failure_reason": type(exc).__name__}
         if isinstance(result, dict):
             last_turn_result = result
             cli._last_turn_result = result
+        else:
+            failure = {
+                "final_response": str(result or ""),
+                "failed": True,
+                "completed": False,
+                "failure_reason": "unknown",
+            }
+            last_turn_result = failure
+            cli._last_turn_result = failure
         _sync_cli_session_id_from_agent(cli)
         # A goal turn's handed-back /steer: the judge, not this turn, decides whether more turns
         # run under the claim, so it goes to the worker log instead of being dropped.
@@ -102,7 +123,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         # run_kanban_goal_loop stops on a failed or interrupted worker turn
         # instead of grinding out empty continuation turns (#91264).
         if not isinstance(result, dict):
-            return {"response": resp or "", "failed": False, "failure_reason": None}
+            return {"response": resp or "", "failed": True, "failure_reason": "unknown"}
         return {
             "response": resp or "",
             "failed": bool(
@@ -142,10 +163,28 @@ def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
         print(msg, flush=True)
 
     def _chat_turn(prompt: str) -> dict:
-        resp = cli.chat(prompt) or ""
+        cli._last_turn_result = None
+        try:
+            resp = cli.chat(prompt) or ""
+        except Exception as exc:
+            failure = {
+                "final_response": "",
+                "failed": True,
+                "completed": False,
+                "failure_reason": type(exc).__name__,
+                "error": str(exc),
+            }
+            cli._last_turn_result = failure
+            return {"response": "", "failed": True, "failure_reason": type(exc).__name__}
         last = getattr(cli, "_last_turn_result", None)
         if not isinstance(last, dict):
-            return {"response": resp, "failed": False, "failure_reason": None}
+            cli._last_turn_result = {
+                "final_response": resp,
+                "failed": True,
+                "completed": False,
+                "failure_reason": "unknown",
+            }
+            return {"response": resp, "failed": True, "failure_reason": "unknown"}
         return {
             "response": resp,
             "failed": bool(

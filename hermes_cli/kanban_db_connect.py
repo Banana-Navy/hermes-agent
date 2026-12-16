@@ -1165,7 +1165,7 @@ def _add_scheduled_until(conn: sqlite3.Connection, ddl: str) -> None:
         if _add_column_if_missing(conn, "tasks", "scheduled_until", ddl) and _table_exists(conn, "task_events"):
             backfill_scheduled_deadlines(conn)
     except BaseException:
-        with contextlib.suppress(sqlite3.OperationalError):
+        with contextlib.suppress(sqlite3.Error):
             conn.execute("ROLLBACK TO scheduled_until_add")
             conn.execute("RELEASE scheduled_until_add")
         raise
@@ -1215,7 +1215,7 @@ def _rebuild_drifted_tables(conn: sqlite3.Connection) -> None:
                 conn.execute(index_sql)
         conn.execute("COMMIT")
     except BaseException:
-        with contextlib.suppress(sqlite3.OperationalError):
+        with contextlib.suppress(sqlite3.Error):
             conn.execute("ROLLBACK")
         raise
 
@@ -1313,7 +1313,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         try:
             yield conn
         except BaseException:
-            with contextlib.suppress(sqlite3.OperationalError):
+            with contextlib.suppress(sqlite3.Error):
                 conn.execute(f"ROLLBACK TO {savepoint}")
                 conn.execute(f"RELEASE {savepoint}")
             raise
@@ -1327,7 +1327,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     except BaseException:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
-        with contextlib.suppress(sqlite3.OperationalError):
+        with contextlib.suppress(sqlite3.Error):
             conn.execute("ROLLBACK")
         raise
     else:
@@ -1336,7 +1336,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         except BaseException:
             # COMMIT exhausted retries or was cancelled with the txn still open;
             # roll back so the connection isn't poisoned for the next BEGIN IMMEDIATE.
-            with contextlib.suppress(sqlite3.OperationalError):
+            with contextlib.suppress(sqlite3.Error):
                 conn.execute("ROLLBACK")
             raise
         # Post-commit torn-extend check — raise now rather than silently corrupt.

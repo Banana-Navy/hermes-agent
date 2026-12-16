@@ -334,12 +334,24 @@ def import_board(
                 "cannot determine a board name from the archive — pass one "
                 "explicitly with --as <slug>"
             )
-        target = _available_slug(requested)
-
         staged_meta = _read_board_metadata(extracted / "board.json")
 
-        board_root = kb.board_dir(target)
-        board_root.mkdir(parents=True, exist_ok=True)
+        # Atomically claim a fresh board directory so concurrent imports never
+        # collide or roll back each other's files.
+        stem = requested[:58].rstrip("-_") or "board"
+        target = _available_slug(requested)
+        suffix = 2
+        while True:
+            board_root = kb.board_dir(target)
+            board_root.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                board_root.mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                while kb.board_exists(f"{stem}-{suffix}") or kb.board_dir(f"{stem}-{suffix}").exists():
+                    suffix += 1
+                target = f"{stem}-{suffix}"
+                suffix += 1
         try:
             shutil.move(str(staged_db), str(board_root / "kanban.db"))
             for tree in ("attachments", "logs"):

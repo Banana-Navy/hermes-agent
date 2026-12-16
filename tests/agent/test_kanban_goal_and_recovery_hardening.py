@@ -102,7 +102,7 @@ def test_managed_goal_mode_stops_on_followup_rate_limit_without_blocking(
         lambda *_a, **_k: ("CONTINUE", "keep going", False, None, False),
     )
 
-    agent = SimpleNamespace(session_id="sess-goal", _interrupt_requested=False, _touch_activity=lambda: None)
+    agent = SimpleNamespace(session_id="sess-goal", _interrupt_requested=False, _touch_activity=lambda desc: None)
     frame = {"text": "initial prompt"}
     context = {
         "task_id": "t_goal_rl",

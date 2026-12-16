@@ -449,13 +449,14 @@ def _run_task_turns(agent, frame, history, context):
     from agent.kanban_turn_recovery import recover_failed_kanban_turns
     # A held steer means the claim was not live: no recovery or goal turn may run under it, and
     # none may replace the result that carries the steer to the receipt and the worker record.
+    _touch = getattr(agent, "_touch_activity", None)
     recover_failed_kanban_turns(
         recover,
         lambda: None if _holds_steer(result) else result,
         task_id=context['task_id'],
         claim_check=lambda: _bound_claim_is_live(context),
         is_interrupted=lambda: bool(getattr(agent, "_interrupt_requested", False)),
-        on_wait_tick=getattr(agent, "_touch_activity", None),
+        on_wait_tick=(lambda: _touch("kanban turn recovery backoff")) if callable(_touch) else None,
         jitter_ratio=0.2,
     )
     from hermes_cli.turn_exit import turn_exit_code
@@ -476,9 +477,25 @@ def _run_task_turns(agent, frame, history, context):
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
-        result = _run_card_turn(agent, context, prompt, _stored_conversation(agent), turn_author=KANBAN_TURN_AUTHOR)
+        try:
+            result = _run_card_turn(agent, context, prompt, _stored_conversation(agent), turn_author=KANBAN_TURN_AUTHOR)
+        except Exception as exc:
+            result = {
+                "final_response": "",
+                "failed": True,
+                "completed": False,
+                "failure_reason": type(exc).__name__,
+                "error": str(exc),
+            }
+            return {"response": "", "failed": True, "failure_reason": type(exc).__name__}
         if not isinstance(result, dict):
-            return {"response": str(result or ""), "failed": True, "failure_reason": "unknown"}
+            result = {
+                "final_response": str(result or ""),
+                "failed": True,
+                "completed": False,
+                "failure_reason": "unknown",
+            }
+            return {"response": result["final_response"], "failed": True, "failure_reason": "unknown"}
         return {
             "response": result.get('final_response', '') or '',
             "failed": bool(
